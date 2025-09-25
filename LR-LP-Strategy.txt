@@ -1,0 +1,157 @@
+//@version=5
+strategy("Custom LR and LP Strategy", overlay=true, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=10)
+
+// --- INPUTS ---
+lr_len = input.int(89, title="Linear Regression Length")
+kc_len = input.int(50, title="Keltner Channel EMA Length")
+kc_mult = input.float(2.0, title="Keltner Channel Multiplier")
+atr_len_profit = input.int(14, "ATR Length for Profit Target")
+angle_threshold = input.float(25.0, "LR Angle Threshold")
+
+// --- INDICATOR CALCULATIONS ---
+// Linear Regression
+lr = ta.linreg(close, lr_len, 0)
+lr_slope = lr - lr[1]
+lr_angle = math.atan(lr_slope) * 180 / math.pi
+
+// Keltner Channels
+kc_basis = ta.ema(close, kc_len)
+kc_atr = ta.atr(kc_len)
+kc_upper = kc_basis + kc_mult * kc_atr
+kc_lower = kc_basis - kc_mult * kc_atr
+
+// ATR for Profit Taking
+atr_profit = ta.atr(atr_len_profit)
+
+// --- PLOTTING ---
+plot(lr, "Linear Regression", color=color.new(color.purple, 0), linewidth=2)
+plot(kc_basis, "KC Basis", color=color.new(color.orange, 0))
+// Changed plot style to circles for KC bands
+plot(kc_upper, "KC Upper", color=color.new(color.gray, 0), style=plot.style_circles, linewidth=1)
+plot(kc_lower, "KC Lower", color=color.new(color.gray, 0), style=plot.style_circles, linewidth=1)
+
+// --- LOCATION PROFILE CODE (from provided file) ---
+// Inputs for Location Profile
+session_timeframe = input('60', title="Location Profile Timeframe")
+percent_of_tpo = input.float(0.70, title="Value Area Percent")
+
+// Calculations
+// Use chart's data directly as per original script to ensure alignment
+tf_high = high
+tf_low = low
+tf_close = close
+
+session_bar_counter = bar_index - ta.valuewhen(ta.change(time(session_timeframe)) != 0, bar_index, 0)
+
+session_high = float(na)
+session_low = float(na)
+session_range = float(na)
+
+session_high := session_bar_counter == 0 ? tf_high : tf_high > nz(session_high[1]) ? tf_high : session_high[1]
+session_low := session_bar_counter == 0 ? tf_low : tf_low < nz(session_low[1]) ? tf_low : session_low[1]
+session_range := session_high - session_low
+
+tpo_section_range = session_range / 25
+
+f_frequency_of_range(_src, _upper_range, _lower_range, _length) =>
+    _adjusted_length = _length < 1 ? 1 : _length
+    _frequency = 0
+    for _i = 0 to _adjusted_length - 1 by 1
+        if _src[_i] >= _lower_range and _src[_i] <= _upper_range
+            _frequency += 1
+    _frequency
+
+tpo_counts = array.new_float(25, 0)
+if tpo_section_range > 0
+    for i = 0 to 24
+        array.set(tpo_counts, i, f_frequency_of_range(tf_close, session_high - tpo_section_range * i, session_high - tpo_section_range * (i + 1), session_bar_counter))
+
+tpo_sum = array.sum(tpo_counts)
+current_poc_value = array.max(tpo_counts)
+current_poc_position = array.indexof(tpo_counts, current_poc_value)
+
+poc_upper = session_high - tpo_section_range * current_poc_position
+
+vah_position = current_poc_position
+val_position = current_poc_position
+current_sum = current_poc_value
+
+// Replicating original logic exactly from Location profile.txt
+for _i = 0 to 25 by 1
+    if current_sum < tpo_sum * percent_of_tpo
+        if vah_position > 0
+            vah_position := vah_position - 1
+            current_sum += array.get(tpo_counts, vah_position)
+
+    if current_sum < tpo_sum * percent_of_tpo
+        if val_position < 24
+            val_position := val_position + 1
+            current_sum += array.get(tpo_counts, val_position)
+
+    if current_sum >= tpo_sum * percent_of_tpo
+        break
+
+vah_value = session_high - tpo_section_range * vah_position
+val_value = session_high - tpo_section_range * (val_position + 1)
+
+// Get previous two session's levels to fix comparison logic
+is_new_session = session_bar_counter == 0
+vah = ta.valuewhen(is_new_session, vah_value[1], 0)
+val = ta.valuewhen(is_new_session, val_value[1], 0)
+poc = ta.valuewhen(is_new_session, poc_upper[1], 0)
+
+vah_prev = ta.valuewhen(is_new_session, vah_value[1], 1)
+
+// Plotting logic corrected to use linebr properly
+plot(is_new_session ? na : vah, title='Value Area High', color=color.new(color.blue, 0), style=plot.style_linebr, linewidth=2)
+plot(is_new_session ? na : val, title='Value Area Low', color=color.new(color.blue, 0), style=plot.style_linebr, linewidth=2)
+plot(is_new_session ? na : poc, title='Point of Control', color=color.new(color.red, 0), style=plot.style_linebr, linewidth=2)
+
+
+// --- STRATEGY LOGIC ---
+// Entry Conditions
+long_trend_cond = lr_slope > 0 and lr_angle > angle_threshold and vah > vah_prev
+short_trend_cond = lr_slope < 0 and lr_angle < -angle_threshold and vah < vah_prev
+
+price_near_level = ta.cross(close, vah) or ta.cross(close, val) or ta.cross(close, poc)
+
+enter_long = long_trend_cond and price_near_level
+enter_short = short_trend_cond and price_near_level
+
+// Exit Conditions
+stop_long = low < low[1] and low < val
+stop_short = high > high[1] and high > vah
+
+// --- ORDER EXECUTION ---
+var float entry_atr = na
+
+// Long Entry
+if (enter_long and strategy.position_size == 0)
+    strategy.entry("e1", strategy.long)
+    entry_atr := atr_profit // Capture ATR on entry
+
+// Short Entry
+if (enter_short and strategy.position_size == 0)
+    strategy.entry("s1", strategy.short)
+    entry_atr := atr_profit // Capture ATR on entry
+
+// Long Exits
+if (strategy.position_size > 0)
+    // Take Profit
+    long_tp_price = strategy.opentrades.entry_price(0) + (4 * entry_atr)
+    strategy.exit("pe1", from_entry="e1", limit=long_tp_price)
+    
+    // Stop Loss
+    if (stop_long)
+        strategy.close("e1", comment="xe1")
+
+// Short Exits
+if (strategy.position_size < 0)
+    // Take Profit
+    short_tp_price = strategy.opentrades.entry_price(0) - (4 * entry_atr)
+    strategy.exit("ps1", from_entry="s1", limit=short_tp_price)
+    
+    // Stop Loss
+    if (stop_short)
+        strategy.close("s1", comment="xs1")
+
